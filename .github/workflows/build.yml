@@ -11,13 +11,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
       - name: Build APK
         run: |
           unzip -q -o *.zip -d src
           PROJ="$(dirname "$(find src -name 'settings.gradle*' | head -n1)")"
+          echo "Project folder: $PROJ"
           cd "$PROJ"
-          if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleDebug; else gradle assembleDebug; fi
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleDebug --stacktrace; else gradle assembleDebug --stacktrace; fi
           mkdir -p "$GITHUB_WORKSPACE/out"
           find . -path '*outputs/apk*' -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
       - uses: actions/upload-artifact@v4
