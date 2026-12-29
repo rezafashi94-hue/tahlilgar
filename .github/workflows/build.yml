@@ -16,8 +16,27 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Decode release signing key (only if the repo secrets are set)
+        id: sign
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
+            echo "ready=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build APK
         id: build
+        env:
+          # Gradle auto-maps an ORG_GRADLE_PROJECT_<name> env var to a project property <name>,
+          # which is how build.gradle's signingConfigs.release block below reads these without the
+          # real password ever being written into this workflow file or into gradle output/logs.
+          ORG_GRADLE_PROJECT_RELEASE_STORE_FILE: ${{ steps.sign.outputs.ready != '' && format('{0}/release.keystore', github.workspace) || '' }}
+          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           unzip -q -o *.zip -d src
           PROJ="$(dirname "$(find src -name 'settings.gradle*' | head -n1)")"
@@ -40,7 +59,7 @@ jobs:
             fi
           done
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleDebug --stacktrace; else gradle assembleDebug --stacktrace; fi
+          if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleRelease --stacktrace; else gradle assembleRelease --stacktrace; fi
           mkdir -p "$GITHUB_WORKSPACE/out"
           find . -path '*outputs/apk*' -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
       - uses: actions/upload-artifact@v4
@@ -64,3 +83,50 @@ jobs:
           tag_name: v${{ steps.ver.outputs.ver }}
           name: نسخه‌ی ${{ steps.ver.outputs.ver }}
           files: out/*.apk
+      - name: Announce release in the Telegram channel
+        # Needs a repo secret named TELEGRAM_BOT_TOKEN (Settings -> Secrets and variables -> Actions
+        # -> New repository secret) -- this is a GitHub Actions secret, separate from the Cloudflare
+        # Worker's own TELEGRAM_BOT_TOKEN secret, even though both hold the same bot token. The bot
+        # also has to be an admin of the channel below (with "Post messages" permission), or this
+        # call fails. If the secret isn't set yet, this step just skips quietly instead of failing
+        # the build, so setting it up is optional.
+        if: steps.ver.outputs.ver != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL: '@tahlilgar_news'
+          VER: ${{ steps.ver.outputs.ver }}
+          PROJ: ${{ steps.build.outputs.proj }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "TELEGRAM_BOT_TOKEN repo secret not set -- skipping the Telegram channel announcement."
+            exit 0
+          fi
+          NOTES_FILE="$PROJ/CHANGELOG_LATEST.txt"
+          if [ -f "$NOTES_FILE" ]; then
+            NOTES="$(cat "$NOTES_FILE")"
+          else
+            NOTES="یک نسخه‌ی تازه از دستیار تحلیل بازار منتشر شد."
+          fi
+          LINK="https://github.com/$REPO/releases/tag/v$VER"
+          python3 - "$VER" "$NOTES" "$LINK" <<'PYEOF'
+          import sys, os, json, urllib.request
+
+          ver, notes, link = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = '🚀 نسخه‌ی تازه‌ی دستیار تحلیل بازار: ' + ver + '\n\n' + notes + '\n\n⬇️ دانلود:\n' + link
+          token = os.environ['TELEGRAM_BOT_TOKEN']
+          chat = os.environ['TELEGRAM_CHANNEL']
+          data = json.dumps({'chat_id': chat, 'text': text, 'disable_web_page_preview': False}).encode('utf-8')
+          req = urllib.request.Request(
+              'https://api.telegram.org/bot' + token + '/sendMessage',
+              data=data,
+              headers={'Content-Type': 'application/json'},
+          )
+          try:
+              with urllib.request.urlopen(req) as resp:
+                  print(resp.read().decode())
+          except Exception as e:
+              # Never fail the whole build just because the announcement post didn't go through
+              # (wrong bot permissions, channel renamed, Telegram hiccup, etc.)
+              print('Telegram channel post failed (release itself still succeeded):', e)
+          PYEOF
