@@ -90,6 +90,19 @@ jobs:
         # also has to be an admin of the channel below (with "Post messages" permission), or this
         # call fails. If the secret isn't set yet, this step just skips quietly instead of failing
         # the build, so setting it up is optional.
+        #
+        # The download link is shown as a single inline button ("⬇️ دانلود") instead of a raw URL
+        # in the message text, and it points straight at the APK asset itself (.../releases/
+        # download/vX/app-release.apk), NOT at the release/tag page -- so tapping it just downloads
+        # the file, it never lands someone on a GitHub page showing the repo, source code or other
+        # releases. disable_web_page_preview also stops Telegram from rendering its own generic
+        # "GitHub repo" preview card underneath the message.
+        #
+        # Optional photo: if the zip you upload contains a file named release_banner.jpg (or .png)
+        # at the project's top level (next to CHANGELOG_LATEST.txt), it is posted as the message's
+        # photo (with the announcement text as its caption) instead of a plain text message -- drop
+        # such a file in next to CHANGELOG_LATEST.txt whenever you want an image/banner on a release
+        # post; leave it out and it posts as plain text + button like before.
         if: steps.ver.outputs.ver != ''
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -108,23 +121,75 @@ jobs:
           else
             NOTES="یک نسخه‌ی تازه از دستیار تحلیل بازار منتشر شد."
           fi
-          LINK="https://github.com/$REPO/releases/tag/v$VER"
-          python3 - "$VER" "$NOTES" "$LINK" <<'PYEOF'
-          import sys, os, json, urllib.request
+          LINK="https://github.com/$REPO/releases/download/v$VER/app-release.apk"
+          BANNER=""
+          for f in "$PROJ/release_banner.jpg" "$PROJ/release_banner.jpeg" "$PROJ/release_banner.png"; do
+            if [ -f "$f" ]; then BANNER="$f"; break; fi
+          done
+          python3 - "$VER" "$NOTES" "$LINK" "$BANNER" <<'PYEOF'
+          import sys, os, json, mimetypes, uuid, urllib.request
 
-          ver, notes, link = sys.argv[1], sys.argv[2], sys.argv[3]
-          text = '🚀 نسخه‌ی تازه‌ی دستیار تحلیل بازار: ' + ver + '\n\n' + notes + '\n\n⬇️ دانلود:\n' + link
+          ver, notes, link, banner = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          text = '🚀 نسخه‌ی تازه‌ی دستیار تحلیل بازار: ' + ver + '\n\n' + notes
           token = os.environ['TELEGRAM_BOT_TOKEN']
           chat = os.environ['TELEGRAM_CHANNEL']
-          data = json.dumps({'chat_id': chat, 'text': text, 'disable_web_page_preview': False}).encode('utf-8')
-          req = urllib.request.Request(
-              'https://api.telegram.org/bot' + token + '/sendMessage',
-              data=data,
-              headers={'Content-Type': 'application/json'},
-          )
-          try:
+          button = {'inline_keyboard': [[{'text': '⬇️ دانلود نسخه‌ی ' + ver, 'url': link}]]}
+
+          def post_json(method, payload):
+              req = urllib.request.Request(
+                  'https://api.telegram.org/bot' + token + '/' + method,
+                  data=json.dumps(payload).encode('utf-8'),
+                  headers={'Content-Type': 'application/json'},
+              )
               with urllib.request.urlopen(req) as resp:
-                  print(resp.read().decode())
+                  return resp.read().decode()
+
+          def post_multipart(method, fields, file_field, file_path):
+              # Telegram's sendPhoto needs the actual image bytes uploaded (a local file path can't
+              # just be passed as a URL), so this builds a minimal multipart/form-data body by hand
+              # -- no extra pip install needed, just the standard library.
+              boundary = uuid.uuid4().hex
+              parts = []
+              for key, val in fields.items():
+                  parts.append(('--' + boundary).encode())
+                  parts.append(('Content-Disposition: form-data; name="%s"' % key).encode())
+                  parts.append(b'')
+                  parts.append(str(val).encode('utf-8'))
+              ctype = mimetypes.guess_type(file_path)[0] or 'application/octet-stream'
+              with open(file_path, 'rb') as fh:
+                  file_bytes = fh.read()
+              fname = os.path.basename(file_path)
+              parts.append(('--' + boundary).encode())
+              parts.append(('Content-Disposition: form-data; name="%s"; filename="%s"' % (file_field, fname)).encode())
+              parts.append(('Content-Type: ' + ctype).encode())
+              parts.append(b'')
+              parts.append(file_bytes)
+              parts.append(('--' + boundary + '--').encode())
+              parts.append(b'')
+              body = b'\r\n'.join(parts)
+              req = urllib.request.Request(
+                  'https://api.telegram.org/bot' + token + '/' + method,
+                  data=body,
+                  headers={'Content-Type': 'multipart/form-data; boundary=' + boundary},
+              )
+              with urllib.request.urlopen(req) as resp:
+                  return resp.read().decode()
+
+          try:
+              if banner:
+                  caption = text if len(text) <= 1024 else text[:1000].rstrip() + '…'
+                  print(post_multipart('sendPhoto', {
+                      'chat_id': chat,
+                      'caption': caption,
+                      'reply_markup': json.dumps(button),
+                  }, 'photo', banner))
+              else:
+                  print(post_json('sendMessage', {
+                      'chat_id': chat,
+                      'text': text,
+                      'disable_web_page_preview': True,
+                      'reply_markup': button,
+                  }))
           except Exception as e:
               # Never fail the whole build just because the announcement post didn't go through
               # (wrong bot permissions, channel renamed, Telegram hiccup, etc.)
